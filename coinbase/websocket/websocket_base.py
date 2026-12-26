@@ -104,6 +104,7 @@ class WSBase(APIBase):
         self._retry_factor = WS_RETRY_FACTOR
         self._retry_count = 0
 
+        # A present channel with no product IDs is a productless subscription.
         self.subscriptions = {}
         self._background_exception = None
         self._retrying = False
@@ -339,7 +340,13 @@ class WSBase(APIBase):
 
                 # remove from subscriptions map
                 if channel in self.subscriptions:
-                    self.subscriptions[channel].difference_update(product_ids)
+                    subscribed = self.subscriptions[channel]
+                    if not product_ids:
+                        del self.subscriptions[channel]
+                    elif subscribed:
+                        subscribed.difference_update(product_ids)
+                        if not subscribed:
+                            del self.subscriptions[channel]
             except (websockets.exceptions.WebSocketException, OSError) as wse:
                 logger.error(
                     "Failed to unsubscribe to %s channel for product IDs %s: %s",
@@ -375,9 +382,8 @@ class WSBase(APIBase):
 
         Async unsubscribe from all channels you are currently subscribed to.
         """
-        for channel, product_ids in self.subscriptions.items():
-            if product_ids:
-                await self.unsubscribe_async(list(product_ids), [channel])
+        for channel, product_ids in list(self.subscriptions.items()):
+            await self.unsubscribe_async(list(product_ids), [channel])
 
     def sleep_with_exception_check(self, sleep: int) -> None:
         """
@@ -465,8 +471,7 @@ class WSBase(APIBase):
         :meta private:
         """
         for channel, product_ids in self.subscriptions.items():
-            if product_ids:
-                await self.subscribe_async(list(product_ids), [channel])
+            await self.subscribe_async(list(product_ids), [channel])
 
     async def _retry_connection(self):
         """

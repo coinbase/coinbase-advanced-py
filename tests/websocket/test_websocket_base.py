@@ -451,6 +451,79 @@ class WSBaseTest(unittest.IsolatedAsyncioTestCase):
             self.ws.subscribe(product_ids=["BTC-USD"], channels=["user"])
 
 
+class WSProductlessSubscriptionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.ws = WSClient(on_message=lambda _: None, retry=False)
+        self.ws.websocket = AsyncMock()
+        self.ws.websocket.open = True
+
+    def sent_messages(self):
+        return [
+            json.loads(call.args[0]) for call in self.ws.websocket.send.await_args_list
+        ]
+
+    async def test_resubscribe_restores_heartbeats_and_remaining_products(self):
+        await self.ws.heartbeats_async()
+        await self.ws.ticker_async(["BTC-USD", "ETH-USD"])
+        await self.ws.ticker_unsubscribe_async(["BTC-USD"])
+        self.ws.websocket.send.reset_mock()
+
+        await self.ws._resubscribe()
+
+        self.assertEqual(
+            self.sent_messages(),
+            [
+                {
+                    "type": SUBSCRIBE_MESSAGE_TYPE,
+                    "product_ids": [],
+                    "channel": "heartbeats",
+                },
+                {
+                    "type": SUBSCRIBE_MESSAGE_TYPE,
+                    "product_ids": ["ETH-USD"],
+                    "channel": "ticker",
+                },
+            ],
+        )
+
+    async def test_unsubscribe_all_includes_productless_channels(self):
+        await self.ws.heartbeats_async()
+        await self.ws.ticker_async(["BTC-USD"])
+        self.ws.websocket.send.reset_mock()
+
+        await self.ws.unsubscribe_all_async()
+
+        self.assertEqual(
+            self.sent_messages(),
+            [
+                {
+                    "type": UNSUBSCRIBE_MESSAGE_TYPE,
+                    "product_ids": [],
+                    "channel": "heartbeats",
+                },
+                {
+                    "type": UNSUBSCRIBE_MESSAGE_TYPE,
+                    "product_ids": ["BTC-USD"],
+                    "channel": "ticker",
+                },
+            ],
+        )
+        self.ws.websocket.send.reset_mock()
+        await self.ws._resubscribe()
+        self.ws.websocket.send.assert_not_awaited()
+
+    async def test_fully_unsubscribed_channels_are_not_restored(self):
+        await self.ws.heartbeats_async()
+        await self.ws.heartbeats_unsubscribe_async()
+        await self.ws.ticker_async(["BTC-USD"])
+        await self.ws.ticker_unsubscribe_async(["BTC-USD"])
+        self.ws.websocket.send.reset_mock()
+
+        await self.ws._resubscribe()
+        self.ws.websocket.send.assert_not_awaited()
+        self.assertFalse(self.ws.subscriptions)
+
+
 class WSDisconnectionTests(unittest.IsolatedAsyncioTestCase):
     # tests that run against a mock websocket server to simulate disconnections
     async def mock_send(self, message):
@@ -503,7 +576,7 @@ class WSDisconnectionTests(unittest.IsolatedAsyncioTestCase):
         )
 
         await self.messages_queue.get()
-        await self.ws.subscribe_async(product_ids=["BTC-USD"], channels=["heartbeats"])
+        await self.ws.heartbeats_async()
         await self.messages_queue.get()
 
         # disconnect and restart the server
@@ -518,10 +591,10 @@ class WSDisconnectionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(resubscribe_1_json["channel"], "ticker")
 
-        resubscribe_2 = await self.messages_queue.get()
+        resubscribe_2 = await asyncio.wait_for(self.messages_queue.get(), timeout=10)
         resubscribe_2_json = json.loads(resubscribe_2)
         self.assertEqual(resubscribe_2_json["type"], SUBSCRIBE_MESSAGE_TYPE)
-        self.assertEqual(resubscribe_2_json["product_ids"], ["BTC-USD"])
+        self.assertEqual(resubscribe_2_json["product_ids"], [])
         self.assertEqual(resubscribe_2_json["channel"], "heartbeats")
 
     async def test_reconnect_fail(self):
